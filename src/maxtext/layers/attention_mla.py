@@ -232,15 +232,23 @@ class Indexer(nnx.Module):
     Returns:
         mask: [b, t, s] - `0.0` at topk_indices, `DEFAULT_MASK_VALUE` (large negative) elsewhere.
     """
-    # 1. Create a range [0, 1, ..., s-1]
-    # 2. Broadcast compare against [b, t, k] to get [b, t, k, s]
-    # 3. Use .any() to see if a s-index is present in any of the k slots
-    is_topk = (jnp.arange(s) == topk_indices[..., None]).any(axis=-2)
-    # 4. Use where to select between 0.0 and the mask value
-    # cast values to dtype
+    b, t, k = topk_indices.shape
+    # Generate helper indices for advanced indexing.
+    # batch_indices [b, 1, 1] and time_indices [1, t, 1] will broadcast with topk_indices [b, t, k]
+    # to form coordinate tuples (batch, time, sequence_index) for scatter update.
+    batch_indices = jnp.arange(b)[:, None, None]
+    time_indices = jnp.arange(t)[None, :, None]
+
     val_true = jnp.array(0.0, dtype=self.dtype)
     val_false = jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype)
-    return jnp.where(is_topk, val_true, val_false)
+
+    # Optimization: Initialize the mask with the default value (val_false)
+    # and use scatter (.at[...].set(...)) to directly write val_true (0.0) at the selected topk_indices.
+    # This avoids a massive broadcasted comparison of shape [b, t, k, s] (O(b*t*k*s)) which OOMs
+    # on CPU and has high overhead on TPU, reducing complexity to O(b*t*s) init + O(b*t*k) write.
+    mask = jnp.full((b, t, s), val_false, dtype=self.dtype)
+    mask = mask.at[batch_indices, time_indices, topk_indices].set(val_true)
+    return mask
 
   def __call__(
       self,
@@ -1077,7 +1085,7 @@ class MLA(Attention):
     log_attention_probs = jnp.log(attention_probs + EPS)
     log_indexer_probs = jnp.log(indexer_probs + EPS)
     kl_per_token = attention_probs * (log_attention_probs - log_indexer_probs)
-    indexer_loss = jnp.mean(jnp.sum(kl_per_token, axis=-1))
+    indexer_loss = jnp.mean(jnp.sum(kl_per_token, axis=-1)) 
 
     return indexer_loss * scaling_factor
 
