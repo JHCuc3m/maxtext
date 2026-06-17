@@ -1610,6 +1610,9 @@ class RoutedMoE(nnx.Module):
       batch_size, sequence_length, _ = x.shape
       x, routing, route_metadata = route(x, logits, pre_bias_logits, rngs, input_ids=sharded_input_ids)
 
+      # Explicit reshard to GMM LHS sharding to force layout transpose once
+      x = self._maybe_shard_with_logical(x, (None, "embed_tensor_transpose"))
+
       if self.config.mlp_bias:
         w0_bias, w1_bias, wo_bias = self.transform_bias(routing.selected_experts, w0_bias, w1_bias, wo_bias)
 
