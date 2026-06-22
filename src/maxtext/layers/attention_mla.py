@@ -75,6 +75,96 @@ from maxtext.utils.sharding import create_sharding
 from maxtext.utils.globals import EPS
 
 
+from functools import partial
+
+@partial(jax.custom_vjp, nondiff_argnums=(4, 5))
+def _indexer_core(q, k_global, weights, attention_mask, indexer_topk, is_sparse_stage):
+  """Core indexer math wrapped in custom VJP to enable sparse backward pass."""
+  logits = jnp.einsum("bthd, bsd -> btsh", q, k_global, precision=jax.lax.Precision.DEFAULT)
+  logits = jax.nn.relu(logits)
+  indexer_score = jnp.einsum("btsh, bth -> bts", logits, weights, precision=jax.lax.Precision.DEFAULT)
+  if attention_mask is not None:
+    indexer_score += attention_mask
+  _, topk_indices = jax.lax.top_k(indexer_score, k=indexer_topk)
+  return indexer_score, topk_indices
+
+def _indexer_core_fwd(q, k_global, weights, attention_mask, indexer_topk, is_sparse_stage):
+  logits = jnp.einsum("bthd, bsd -> btsh", q, k_global, precision=jax.lax.Precision.DEFAULT)
+  logits = jax.nn.relu(logits)
+  indexer_score = jnp.einsum("btsh, bth -> bts", logits, weights, precision=jax.lax.Precision.DEFAULT)
+  if attention_mask is not None:
+    indexer_score += attention_mask
+  _, topk_indices = jax.lax.top_k(indexer_score, k=indexer_topk)
+  
+  if is_sparse_stage:
+    # Stage 2: Sparse Training (Save memory: only save k_active of shape [b, t, k, d])
+    b, t, k_val = topk_indices.shape
+    batch_indices = jnp.arange(b)[:, None, None]
+    k_active = k_global[batch_indices, topk_indices]
+    residuals = (q, weights, topk_indices, k_active, None)
+  else:
+    # Stage 1: Dense Warm-up (Must save full k_global for dense gradients)
+    residuals = (q, weights, topk_indices, None, k_global)
+    
+  return (indexer_score, topk_indices), residuals
+
+def _indexer_core_bwd(indexer_topk, is_sparse_stage, residuals, g):
+  q, weights, topk_indices, k_active, k_global = residuals
+  g_indexer_score, _ = g
+  
+  if is_sparse_stage:
+    # ==========================================================================
+    # STAGE 2: SPARSE TRAINING (Optimized Sparse Path - 1024 x 2048 Matmuls)
+    # ==========================================================================
+    # Slice gradient to active space [b, t, k]
+    g_score_active = jnp.take_along_axis(g_indexer_score, topk_indices, axis=-1)
+    
+    # Recompute pre-relu logits_active (tiny matmul: [t, k, h])
+    logits_active_pre_relu = jnp.einsum("bthd, btkd -> btkh", q, k_active, precision=jax.lax.Precision.DEFAULT)
+    logits_active = jax.nn.relu(logits_active_pre_relu)
+    
+    # Sparse Gradients
+    g_weights = jnp.einsum("btk, btkh -> bth", g_score_active, logits_active, precision=jax.lax.Precision.DEFAULT)
+    g_logits_active = jnp.einsum("btk, bth -> btkh", g_score_active, weights)
+    
+    # Backprop through ReLU
+    g_logits_active_pre_relu = g_logits_active * (logits_active_pre_relu > 0)
+    
+    g_q = jnp.einsum("btkh, btkd -> bthd", g_logits_active_pre_relu, k_active, precision=jax.lax.Precision.DEFAULT)
+    g_k_active = jnp.einsum("btkh, bthd -> btkd", g_logits_active_pre_relu, q, precision=jax.lax.Precision.DEFAULT)
+    
+    # Scatter-add g_k_active to g_k_global
+    b, t, k_val = topk_indices.shape
+    s = g_indexer_score.shape[-1]
+    batch_indices = jnp.arange(b)[:, None, None]
+    
+    g_k_global = jnp.zeros((b, s, k_active.shape[-1]), dtype=k_active.dtype)
+    g_k_global = g_k_global.at[batch_indices, topk_indices].add(g_k_active)
+    
+  else:
+    # ==========================================================================
+    # STAGE 1: DENSE WARM-UP (Fallback Dense Path for Dense Training)
+    # ==========================================================================
+    # Recompute dense logits
+    logits_pre_relu = jnp.einsum("bthd, bsd -> btsh", q, k_global, precision=jax.lax.Precision.DEFAULT)
+    logits = jax.nn.relu(logits_pre_relu)
+    
+    # Dense Gradients
+    g_weights = jnp.einsum("bts, btsh -> bth", g_indexer_score, logits, precision=jax.lax.Precision.DEFAULT)
+    g_logits = jnp.einsum("bts, bth -> btsh", g_indexer_score, weights)
+    
+    # Backprop through ReLU
+    g_logits_pre_relu = g_logits * (logits_pre_relu > 0)
+    
+    g_q = jnp.einsum("btsh, bsd -> bthd", g_logits_pre_relu, k_global, precision=jax.lax.Precision.DEFAULT)
+    g_k_global = jnp.einsum("btsh, bthd -> bsd", g_logits_pre_relu, q, precision=jax.lax.Precision.DEFAULT)
+    
+  g_attention_mask = g_indexer_score if g_indexer_score is not None else None
+  return g_q, g_k_global, g_weights, g_attention_mask
+
+_indexer_core.defvjp(_indexer_core_fwd, _indexer_core_bwd)
+
+
 PLACEHOLDER_SEQ_LEN = 1
 
 
@@ -342,31 +432,25 @@ class Indexer(nnx.Module):
     if k.shape[1] <= self.indexer_topk:
       return None, None, None
 
-    # Compute Index Scores
-    # QK product: relu(q @ k.T), [b, t, s, h]
-    # Similar to MQA, each key is shared by h query head
-    logits = jnp.einsum("bthd, bsd -> btsh", q, k, precision=self.config.matmul_precision)
-    logits = jax.nn.relu(logits)
+    # Combine masks for the indexer core
+    combined_mask = None
+    if cached_s is not None:
+      combined_mask = jnp.where(cached_s > 0, 0.0, DEFAULT_MASK_VALUE)[:, None, :]
+    if attention_mask is not None:
+      if combined_mask is not None:
+        combined_mask += attention_mask
+      else:
+        combined_mask = attention_mask
+
     # Compute head weights: project from input, [b, t, embed_dim] -> [b, t, h]
     weights = self.weights_proj(inputs_q)
-    # Weights scaling affect indexer_score, but does not affect topk_indices. Keep scaling for numerical stability.
-    # https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/87e509a2e5a100d221c97df52c6e8be7835f0057/inference/model.py#L478-L480
     weights = weights * (self.n_heads**-0.5) * self.softmax_scale
-    # Aggregate head-wise logits: logits @ weights
-    indexer_score = jnp.einsum("btsh, bth -> bts", logits, weights, precision=self.config.matmul_precision)  # [b, t, s]
 
-    internal_padding_mask = None
-    if cached_s is not None:
-      # cached_s marks valid tokens from the original prefill step and all subsequent AR steps
-      internal_padding_mask = jnp.where(cached_s > 0, 0.0, DEFAULT_MASK_VALUE)
-      indexer_score += internal_padding_mask[:, None, :]
-
-    # Apply attention mask before TopK
-    if attention_mask is not None:
-      indexer_score += attention_mask
-
-    # TopK selection based on index score
-    _, topk_indices = jax.lax.top_k(indexer_score, k=self.indexer_topk)  # topk_indices [b, t, k]
+    # Call the custom VJP indexer core to avoid dense recomputation in BWD
+    is_sparse_stage = self.config.indexer_sparse_training
+    indexer_score, topk_indices = _indexer_core(
+        q, k, weights, combined_mask, self.indexer_topk, is_sparse_stage
+    )
 
     # Create Sparse Index Mask: 0 and large negatives
     indexer_mask = self.generate_mask(topk_indices, k.shape[1])  # [b, t, s]
@@ -375,8 +459,8 @@ class Indexer(nnx.Module):
     if attention_mask is not None:
       indexer_mask += attention_mask
 
-    if internal_padding_mask is not None:
-      indexer_mask += internal_padding_mask[:, None, :]
+    if cached_s is not None:
+      indexer_mask += jnp.where(cached_s > 0, 0.0, DEFAULT_MASK_VALUE)[:, None, :]
 
     return indexer_mask, topk_indices, indexer_score
 
